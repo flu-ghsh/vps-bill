@@ -17,7 +17,7 @@ from .backup_archive import create_backup_archive, delete_old_backup_files
 from .billing import annual_equivalent_minor, cycle_label, money, monthly_equivalent_minor, next_due, parse_amount_minor, sum_by_currency
 from .config import Settings
 from .db import Database
-from .monitoring import ping_probe, valid_ip
+from .monitoring import ping_probe, normalize_target, resolve_target, card_address_suffix
 from .updates import changelog_to_telegram_html, create_update_request, is_newer, latest_release
 from .ui import (
     EMOJI_SLOTS,
@@ -456,6 +456,11 @@ class BotHandlers:
             text += "\n\nПока серверов нет."
         await q.message.edit_text(text, reply_markup=kb(rows))
 
+    async def _server_card(self, server: dict, emojis: dict[str, str]) -> str:
+        display = dict(server)
+        display["address_suffix"] = await card_address_suffix(str(server.get("ip") or ""))
+        return server_card(display, emojis)
+
     async def server(self, q: CallbackQuery):
         data = str(q.data or "")
         try:
@@ -469,7 +474,7 @@ class BotHandlers:
             return
         try:
             await q.message.edit_text(
-                server_card(s, emojis),
+                await self._server_card(s, emojis),
                 reply_markup=server_buttons(sid, emojis, balance_mode=str(s.get("billing_mode") or "") == "balance"),
             )
             await q.answer()
@@ -862,7 +867,7 @@ class BotHandlers:
             "• через 3 дня\n"
             "• через 7 дней\n"
             "• через 30 дней\n\n"
-            "У них будут IP, хостер, страна, теги и заметки. Мониторинг будет выключен."
+            "У них будут DNS/IP, хостер, страна, теги и заметки. Мониторинг будет выключен."
         )
         await q.message.edit_text(text, reply_markup=demo_confirm_keyboard("add", self.emojis))
 
@@ -1560,24 +1565,30 @@ class BotHandlers:
 
         async def check(server):
             ip = str(server.get("ip") or "").strip()
-            if not valid_ip(ip):
-                return "⚪ IP не указан" if not ip else "⚪ Некорректный IP"
+            if not ip:
+                return "⚪ DNS/IP не указан", ""
             async with semaphore:
                 try:
-                    ok = await ping_probe(ip, timeout, attempts=1)
-                    return "🟢 Доступен" if ok else "🔴 Не отвечает на Ping"
+                    resolved = await resolve_target(ip, timeout)
+                except (ValueError, OSError, asyncio.TimeoutError):
+                    return "🔴 Ошибка DNS/IP", ""
+                try:
+                    ok = await ping_probe(resolved, timeout, attempts=1)
+                    return ("🟢 Доступен" if ok else "🔴 Не отвечает на Ping"), resolved
                 except Exception:
-                    return "🔴 Ошибка Ping"
+                    return "🔴 Ошибка Ping", resolved
 
         statuses = await asyncio.gather(*(check(s) for s in servers))
         lines = [f"{e(self.emojis, 'monitor')} <b>Проверка доступности сейчас (Ping)</b>", ""]
-        available = sum(x.startswith("🟢") for x in statuses)
-        unreachable = sum(x.startswith("🔴") for x in statuses)
-        lines.append(f"Доступны: <b>{available}</b> · Не ответили: <b>{unreachable}</b> · Без IP: <b>{len(servers)-available-unreachable}</b>")
+        available = sum(x.startswith("🟢") for x, _ in statuses)
+        unreachable = sum(x.startswith("🔴") for x, _ in statuses)
+        lines.append(f"Доступны: <b>{available}</b> · Ошибки: <b>{unreachable}</b> · Без DNS/IP: <b>{len(servers)-available-unreachable}</b>")
         lines.append("Не отвечает на Ping не всегда означает, что VPS выключен: ICMP может быть заблокирован.")
         lines.append("")
-        for server, status in zip(servers, statuses):
-            lines.append(f"• <b>{h(server['name'])}</b> ({h(server.get('ip') or '-')}) — {status}")
+        for server, (status, resolved) in zip(servers, statuses):
+            target = str(server.get('ip') or '-')
+            address = f"{h(target)} → {h(resolved)}" if resolved and resolved != target else h(target)
+            lines.append(f"• <b>{h(server['name'])}</b> ({address}) — {status}")
         # A Telegram message cannot exceed 4096 characters.
         message = ""
         for line in lines:
@@ -1688,7 +1699,7 @@ class BotHandlers:
         await q.answer("Мониторинг включён" if enabled else "Мониторинг выключен")
         server = self.db.get_server(sid)
         lines = [f"{e(self.emojis, 'edit')} <b>Данные VPS</b>", "", f"<b>{h(server['name'])}</b>"]
-        fields = (("ip", "ip", "IP"), ("country", "country", "Страна"), ("tags", "tags", "Теги"), ("notes", "notes", "Заметка"))
+        fields = (("ip", "ip", "DNS/IP"), ("country", "country", "Страна"), ("tags", "tags", "Теги"), ("notes", "notes", "Заметка"))
         for key, slot, label in fields:
             value = str(server.get(key) or "").strip() or "-"
             if key == "tags" and value != "-":
@@ -1967,7 +1978,7 @@ class BotHandlers:
         server = self.db.get_server(sid)
         await q.message.edit_text(
             f"{e(self.emojis, 'success')} <b>Баланс обновлён</b>\n\n"
-            + server_card(server, self.emojis),
+            + await self._server_card(server, self.emojis),
             reply_markup=server_buttons(sid, self.emojis, balance_mode=True),
         )
 
@@ -1978,7 +1989,7 @@ class BotHandlers:
         server = self.db.get_server(sid)
         if not server:
             return await q.message.edit_text("Сервер не найден", reply_markup=back_main(self.emojis))
-        await q.message.edit_text(server_card(server, self.emojis),
+        await q.message.edit_text(await self._server_card(server, self.emojis),
                                   reply_markup=server_buttons(sid, self.emojis, balance_mode=True))
 
     async def balance_topup_start(self, q: CallbackQuery, state: FSMContext, server_id: int | None = None):
@@ -2008,7 +2019,7 @@ class BotHandlers:
         await state.clear()
         server = self.db.get_server(sid)
         await m.answer(
-            f"{e(self.emojis, 'paid')} <b>Баланс пополнен</b>\n\nДобавлено: <b>{money(amount, server['currency'])}</b>\nТекущий расчётный баланс: <b>{money(new_balance, server['currency'])}</b>\n\n" + server_card(server, self.emojis),
+            f"{e(self.emojis, 'paid')} <b>Баланс пополнен</b>\n\nДобавлено: <b>{money(amount, server['currency'])}</b>\nТекущий расчётный баланс: <b>{money(new_balance, server['currency'])}</b>\n\n" + await self._server_card(server, self.emojis),
             reply_markup=server_buttons(sid, self.emojis, balance_mode=True),
         )
 
@@ -2059,7 +2070,7 @@ class BotHandlers:
         lines.append(f"{e(self.emojis, 'money')} Стоимость: <b>{h(money(server['amount_minor'], server['currency']))}</b>")
         lines.append(f"{e(self.emojis, 'cycle')} Период: <b>{h(cycle_label(server['cycle'], server.get('cycle_days')))}</b>")
         fields = (
-            ("ip", "ip", "IP"),
+            ("ip", "ip", "DNS/IP"),
             ("country", "country", "Страна"),
             ("tags", "tags", "Теги"),
             ("notes", "notes", "Заметка"),
@@ -2124,7 +2135,7 @@ class BotHandlers:
         await q.answer("Цена изменена")
         server = self.db.get_server(sid)
         await q.message.edit_text(
-            f"{e(self.emojis, 'success')} <b>Стоимость за сутки обновлена</b>\n\n" + server_card(server, self.emojis),
+            f"{e(self.emojis, 'success')} <b>Стоимость за сутки обновлена</b>\n\n" + await self._server_card(server, self.emojis),
             reply_markup=server_buttons(sid, self.emojis, balance_mode=True),
         )
 
@@ -2135,7 +2146,7 @@ class BotHandlers:
         server = self.db.get_server(sid)
         if not server:
             return await q.message.edit_text("Сервер не найден", reply_markup=back_main(self.emojis))
-        await q.message.edit_text(server_card(server, self.emojis),
+        await q.message.edit_text(await self._server_card(server, self.emojis),
                                   reply_markup=server_buttons(sid, self.emojis, balance_mode=True))
 
     async def tariff_open(self, q: CallbackQuery, state: FSMContext):
@@ -2238,7 +2249,7 @@ class BotHandlers:
         await q.answer('Тариф обновлён')
         await q.message.edit_text(
             f"{e(self.emojis, 'paid')} <b>Тариф сохранён</b>\n\n"
-            + server_card(server, self.emojis),
+            + await self._server_card(server, self.emojis),
             reply_markup=server_buttons(sid, self.emojis),
         )
 
@@ -2249,7 +2260,7 @@ class BotHandlers:
         server = self.db.get_server(sid)
         if not server or server.get('deleted_at'):
             return await q.message.edit_text('Сервер не найден.', reply_markup=back_main(self.emojis))
-        await q.message.edit_text(server_card(server, self.emojis),
+        await q.message.edit_text(await self._server_card(server, self.emojis),
                                   reply_markup=server_buttons(sid, self.emojis,
                                       balance_mode=str(server.get('billing_mode') or '') == 'balance'))
 
@@ -2280,7 +2291,7 @@ class BotHandlers:
         await q.answer("Страна сохранена")
         server = self.db.get_server(sid)
         await q.message.edit_text(
-            f"{e(self.emojis, 'paid')} <b>Сохранено</b>\n\n" + server_card(server, self.emojis),
+            f"{e(self.emojis, 'paid')} <b>Сохранено</b>\n\n" + await self._server_card(server, self.emojis),
             reply_markup=server_buttons(sid, self.emojis, balance_mode=str(server.get("billing_mode") or "") == "balance"),
         )
 
@@ -2321,7 +2332,7 @@ class BotHandlers:
         sid = int(sid_raw)
         labels = {
             "name": "новое имя сервера",
-            "ip": "IP",
+            "ip": "DNS-имя или IP (например, vps.example.com)",
             "country": "страну",
             "tags": "теги через запятую",
             "notes": "заметку",
@@ -2347,7 +2358,7 @@ class BotHandlers:
         if not server or server.get("deleted_at"):
             return await q.message.edit_text("Сервер не найден.", reply_markup=back_main(self.emojis))
         await q.message.edit_text(
-            server_card(server, self.emojis),
+            await self._server_card(server, self.emojis),
             reply_markup=server_buttons(
                 sid,
                 self.emojis,
@@ -2372,6 +2383,11 @@ class BotHandlers:
                 return await m.answer("Имя сервера нельзя очистить. Введите новое имя.", reply_markup=server_edit_back_keyboard(sid, self.emojis))
         elif value == "-":
             value = ""
+        if field == "ip" and value:
+            try:
+                value = normalize_target(value)
+            except ValueError as exc:
+                return await m.answer(h(str(exc)), reply_markup=server_edit_back_keyboard(sid, self.emojis))
         if field == "tag_add":
             self.db.add_server_tag(sid, value)
         else:
@@ -2379,7 +2395,7 @@ class BotHandlers:
         await state.clear()
         server = self.db.get_server(sid)
         await m.answer(
-            f"{e(self.emojis, 'paid')} <b>Сохранено</b>\n\n" + server_card(server, self.emojis),
+            f"{e(self.emojis, 'paid')} <b>Сохранено</b>\n\n" + await self._server_card(server, self.emojis),
             reply_markup=server_buttons(sid, self.emojis, balance_mode=str(server.get("billing_mode") or "") == "balance"),
         )
 
@@ -2403,11 +2419,11 @@ class BotHandlers:
     async def archive_item(self, q: CallbackQuery):
         await q.answer(); sid=int(q.data.split(":",1)[1]); srv=self.db.get_server(sid)
         if not srv: return await self.archive_page(q)
-        await q.message.edit_text(server_card(srv,self.emojis), reply_markup=archive_item_keyboard(sid,self.emojis))
+        await q.message.edit_text(await self._server_card(srv,self.emojis), reply_markup=archive_item_keyboard(sid,self.emojis))
 
     async def archive_restore(self, q: CallbackQuery):
         sid=int(q.data.split(":",1)[1]); self.db.restore_archived_server(sid); await q.answer("Возвращён в активные")
-        await q.message.edit_text(server_card(self.db.get_server(sid),self.emojis), reply_markup=server_buttons(sid,self.emojis,balance_mode=str(self.db.get_server(sid).get("billing_mode") or "")=="balance"))
+        await q.message.edit_text(await self._server_card(self.db.get_server(sid),self.emojis), reply_markup=server_buttons(sid,self.emojis,balance_mode=str(self.db.get_server(sid).get("billing_mode") or "")=="balance"))
 
     async def archive_to_trash(self, q: CallbackQuery):
         sid=int(q.data.split(":",1)[1]); self.db.archive_to_trash(sid); await q.answer("Перемещено в корзину")
@@ -2462,14 +2478,14 @@ class BotHandlers:
                 f"{e(self.emojis, 'trash')} <b>Корзина</b>",
                 reply_markup=trash_list_keyboard(items, self.emojis),
             )
-        await q.message.edit_text(server_card(server, self.emojis), reply_markup=trash_item_keyboard(sid, self.emojis))
+        await q.message.edit_text(await self._server_card(server, self.emojis), reply_markup=trash_item_keyboard(sid, self.emojis))
 
     async def restore_server(self, q: CallbackQuery):
         sid = int(q.data.split(":", 1)[1])
         self.db.restore_server(sid)
         await q.answer("Восстановлено ✅")
         server = self.db.get_server(sid)
-        await q.message.edit_text(server_card(server, self.emojis), reply_markup=server_buttons(sid, self.emojis, balance_mode=str(server.get("billing_mode") or "") == "balance"))
+        await q.message.edit_text(await self._server_card(server, self.emojis), reply_markup=server_buttons(sid, self.emojis, balance_mode=str(server.get("billing_mode") or "") == "balance"))
 
     async def purge_ask(self, q: CallbackQuery):
         sid = int(q.data.split(":", 1)[1])
@@ -2687,7 +2703,7 @@ class BotHandlers:
                 server = self.db.get_server(sid)
                 await m.answer(
                     f"{e(self.emojis, 'paid')} <b>VPS добавлен к общему балансу хостера</b>\n\n"
-                    + server_card(server,self.emojis),
+                    + await self._server_card(server,self.emojis),
                     reply_markup=server_buttons(sid,self.emojis,balance_mode=True),
                 )
                 return
@@ -2732,9 +2748,9 @@ class BotHandlers:
         await state.clear()
         await q.answer("VPS добавлен")
         s = self.db.get_server(sid)
-        monitor_hint = "\n\n📡 <b>Нужен мониторинг доступности?</b>\nДобавь IP в <b>Данные - IP</b>, после этого можно включить мониторинг сервера."
+        monitor_hint = "\n\n📡 <b>Нужен мониторинг доступности?</b>\nДобавь DNS/IP в <b>Данные - DNS/IP</b>, после этого можно включить мониторинг сервера."
         await q.message.edit_text(
-            f"{e(self.emojis, 'paid')} <b>VPS добавлен</b>\n\n" + server_card(s, self.emojis) + monitor_hint,
+            f"{e(self.emojis, 'paid')} <b>VPS добавлен</b>\n\n" + await self._server_card(s, self.emojis) + monitor_hint,
             reply_markup=server_buttons(sid, self.emojis, balance_mode=True),
         )
 
@@ -2787,10 +2803,10 @@ class BotHandlers:
         suffix = "\n\n✅ Платёж добавлен в траты этого месяца." if record else ""
         monitor_hint = (
             "\n\n📡 <b>Нужен мониторинг доступности?</b>\n"
-            "Добавь IP в <b>Данные - IP</b>, после этого можно включить мониторинг сервера."
+            "Добавь DNS/IP в <b>Данные - DNS/IP</b>, после этого можно включить мониторинг сервера."
         )
         await q.message.edit_text(
-            f"{e(self.emojis, 'paid')} <b>VPS добавлен</b>\n\n" + server_card(s, self.emojis) + suffix + monitor_hint,
+            f"{e(self.emojis, 'paid')} <b>VPS добавлен</b>\n\n" + await self._server_card(s, self.emojis) + suffix + monitor_hint,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [button(self.emojis, "back", "К карточке", f"srvopen:{sid}")],
             ]),
@@ -2826,6 +2842,6 @@ class BotHandlers:
         s = self.db.get_server(sid)
         emojis = self.emojis
         await q.message.edit_text(
-            f"{e(emojis, 'paid')} <b>Дата изменена</b>\n\n" + server_card(s, emojis),
+            f"{e(emojis, 'paid')} <b>Дата изменена</b>\n\n" + await self._server_card(s, emojis),
             reply_markup=server_buttons(sid, emojis, balance_mode=str(s.get("billing_mode") or "") == "balance"),
         )

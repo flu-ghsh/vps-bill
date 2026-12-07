@@ -46,7 +46,7 @@ EMOJI_SLOTS: dict[str, tuple[str, str]] = {
     "status_active": ("🟢", "Активен"),
     "tags": ("🏷", "Теги"),
     "edit": ("✏️", "Данные"),
-    "ip": ("🌐", "IP"),
+    "ip": ("🌐", "DNS/IP"),
     "country": ("🌍", "Страна"),
     "trash": ("🗑", "Корзина"),
     "restore": ("↩️", "Восстановить"),
@@ -171,7 +171,7 @@ def server_details_keyboard(server_id: int, emojis: dict[str, str], *, has_ip: b
     rows = [
         [button(emojis, "edit", "Имя", f"editfield:{server_id}:name", style="success")],
         [
-            button(emojis, "ip", "IP", f"editfield:{server_id}:ip", style="success" if has_ip else None),
+            button(emojis, "ip", "DNS/IP", f"editfield:{server_id}:ip", style="success" if has_ip else None),
             button(emojis, "country", "Страна", f"country:choose:{server_id}", style="success" if has_country else None),
         ],
         [button(emojis, "tags", "Теги", f"tag:choose:{server_id}", style="success" if has_tags else None)],
@@ -249,12 +249,12 @@ def monitoring_settings_keyboard(
         "on": "ВКЛ",
         "partial": "ЧАСТИЧНО",
         "off": "ВЫКЛ",
-        "none": "НЕТ VPS С IP",
+        "none": "НЕТ VPS С DNS/IP",
     }.get(all_state, "ВЫКЛ")
     rows.append([button(
         emojis,
         "monitor",
-        f"Мониторинг всех VPS с IP: {state_label}",
+        f"Мониторинг всех VPS с DNS/IP: {state_label}",
         "monitor:enableall",
         style="success" if enabled and all_state == "on" else None,
     )])
@@ -761,7 +761,11 @@ def server_card(server: dict, emojis: dict[str, str]) -> str:
             f"{e(emojis, 'cycle')} {h(cycle_label(server['cycle'], server['cycle_days']))}",
         ]
     if server.get("ip"):
-        lines.append(f"{e(emojis, 'ip')} <code>{h(server['ip'])}</code>")
+        suffix = server.get("address_suffix")
+        address = f"<code>{h(server['ip'])}</code>"
+        if suffix:
+            address += f" (<code>{h(suffix)}</code>)"
+        lines.append(f"{e(emojis, 'ip')} {address}")
         if server.get("monitor_enabled"):
             lines.append(f"{e(emojis, 'monitor')} Мониторинг доступности: <b>включён</b>")
     if server.get("country"):

@@ -51,7 +51,10 @@ sync_dir(){
 }
 sync_file(){
   local name="$1"
-  [[ -f "$ARCHIVE_ROOT/$name" ]] && cp -aL "$ARCHIVE_ROOT/$name" "$REPO_DIR/$name"
+  if [[ -f "$ARCHIVE_ROOT/$name" ]]; then
+    cp -aL "$ARCHIVE_ROOT/$name" "$REPO_DIR/$name"
+  fi
+  return 0
 }
 
 for d in app scripts tests systemd docs; do sync_dir "$d"; done

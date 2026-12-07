@@ -2,14 +2,57 @@ from __future__ import annotations
 
 import asyncio
 import re
-
-
-_IP_RE = re.compile(r"[0-9A-Fa-f:.]+")
+import ipaddress
+import socket
 
 
 def valid_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(str(value or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def normalize_target(value: str) -> str:
     value = str(value or "").strip()
-    return bool(value and len(value) <= 255 and _IP_RE.fullmatch(value))
+    if valid_ip(value):
+        return str(ipaddress.ip_address(value))
+    try:
+        name = value.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("Некорректное DNS-имя") from None
+    labels = name.rstrip(".").split(".")
+    if (len(name.rstrip(".")) > 253 or not labels or
+            not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", x) for x in labels)
+            or all(x.isdigit() for x in labels) or name.endswith("..")):
+        raise ValueError("Введите DNS-имя или IPv4/IPv6 без протокола и порта")
+    return name
+
+
+async def resolve_target(target: str, timeout: int) -> str:
+    target = normalize_target(target)
+    if valid_ip(target):
+        return target
+    records = await asyncio.wait_for(
+        asyncio.get_running_loop().getaddrinfo(target, None, type=socket.SOCK_STREAM),
+        timeout=timeout,
+    )
+    # Prefer IPv4 where available; IPv6-only names are supported too.
+    addresses = [r[4][0] for r in records if r[0] in (socket.AF_INET, socket.AF_INET6)]
+    if not addresses:
+        raise OSError("DNS: no addresses")
+    return next((ip for ip in addresses if valid_ip(ip) and ':' not in ip), addresses[0])
+
+
+async def card_address_suffix(target: str, timeout: int = 3) -> str:
+    """Resolve on card rendering; never replace the stored DNS name."""
+    if not target or valid_ip(target):
+        return ""
+    try:
+        return await resolve_target(target, timeout)
+    except (OSError, ValueError, TimeoutError):
+        return "ошибка DNS"
 
 
 async def ping_once(ip: str, timeout: int) -> bool:
@@ -78,6 +121,15 @@ async def tcp_probe(ip: str, port: int, timeout: int) -> bool:
 async def probe_host(ip: str, *, method: str, port: int, timeout: int) -> tuple[bool, dict[str, str]]:
     method = method if method in {"auto", "ping", "tcp"} else "auto"
     details = {"method": method, "ping": "skip", "tcp": "skip", "port": str(port)}
+
+    try:
+        ip = await resolve_target(ip, timeout)
+    except (ValueError, OSError, asyncio.TimeoutError):
+        details["dns"] = "error"
+        details["resolved_ip"] = ""
+        return False, details
+    details["resolved_ip"] = ip
+    details["dns"] = "ok"
 
     if method in {"auto", "ping"}:
         ping_ok = await ping_probe(ip, timeout)

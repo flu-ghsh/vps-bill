@@ -45,7 +45,7 @@ def test_manual_monitor_has_button_handler_and_ping():
     handlers=Path('app/handlers.py').read_text()
     assert 'callback_data="monitor:checknow"' not in ui or 'monitor:checknow' in ui
     assert '"monitor:checknow"' in ui and 'F.data == "monitor:checknow"' in handlers
-    assert 'ping_probe(ip, timeout, attempts=1)' in handlers
+    assert 'ping_probe(resolved, timeout, attempts=1)' in handlers
     assert 'await q.message.answer(message)' in handlers
     tree=ast.parse(handlers)
     cls=next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name=='BotHandlers')

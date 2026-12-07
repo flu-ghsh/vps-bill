@@ -1394,7 +1394,7 @@ class Database:
             if not row:
                 raise ValueError("Сервер не найден")
             if not str(row["ip"] or "").strip():
-                raise ValueError("Сначала укажите IP")
+                raise ValueError("Сначала укажите DNS/IP")
             value = 0 if bool(row["monitor_enabled"]) else 1
             c.execute("UPDATE servers SET monitor_enabled=?, updated_at=? WHERE id=?", (value, now_iso(), server_id))
             if not value:

@@ -308,7 +308,7 @@ class Notifier:
         tcp_status = details.get("tcp")
         if tcp_status in {"timeout", "error", "invalid"}:
             name = str(s.get("name") or "").strip().replace("\n", " ").replace("\r", " ") or "Без названия"
-            ip = str(s.get("ip") or "").strip()
+            ip = details.get("resolved_ip") or str(s.get("ip") or "").strip()
             port = details.get("port", "?")
             label = {"timeout": "TIMEOUT", "error": "NETWORK ERROR", "invalid": "INVALID IP"}[tcp_status]
             print(
@@ -319,6 +319,8 @@ class Notifier:
 
 
     def _probe_summary(self, details: dict[str, str]) -> str:
+        if details.get("dns") == "error":
+            return "DNS/IP: <b>не удалось получить адрес</b>"
         method = details.get("method", "auto")
         port = details.get("port", str(self.db.monitor_tcp_port()))
         lines: list[str] = []
@@ -360,11 +362,17 @@ class Notifier:
             return
         emojis = self.db.get_emojis()
         probe_summary = self._probe_summary(details)
+        target = str(s.get("ip") or "")
+        resolved = details.get("resolved_ip") or ""
+        address = h(target)
+        if resolved and resolved != target:
+            address += f" → {h(resolved)}"
+
         if transition == "down":
             text = (
                 f"{e(emojis, 'status_down')} <b>СЕРВЕР НЕДОСТУПЕН</b>\n\n"
                 f"{e(emojis, 'server')} <b>{h(s['name'])}</b>\n"
-                f"{e(emojis, 'ip')} <code>{h(s['ip'])}</code>\n"
+                f"{e(emojis, 'ip')} <code>{address}</code>\n"
                 f"Хостер: {h(s.get('provider') or '-')}\n\n"
                 f"Не отвечает после <b>{self.db.monitor_failures()} проверок подряд</b>.\n"
                 f"{probe_summary}"
@@ -373,7 +381,7 @@ class Notifier:
             text = (
                 f"{e(emojis, 'status_up')} <b>СЕРВЕР ВОССТАНОВЛЕН</b>\n\n"
                 f"{e(emojis, 'server')} <b>{h(s['name'])}</b>\n"
-                f"{e(emojis, 'ip')} <code>{h(s['ip'])}</code>\n"
+                f"{e(emojis, 'ip')} <code>{address}</code>\n"
                 f"Хостер: {h(s.get('provider') or '-')}\n\n"
                 "Сервер снова отвечает.\n"
                 f"{probe_summary}"
