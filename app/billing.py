@@ -92,6 +92,8 @@ def sum_by_currency(rows: Iterable[dict], amount_key: str = "amount_minor") -> d
     for row in rows:
         # The monthly daily-use row is informational. Balance top-ups already
         # count as real payments, so do not count consumption a second time.
+        if row.get("kind") == "ip_change_balance":
+            continue
         if str(row.get("note") or "").startswith("Расход за ежедневный VPS (начисление"):
             continue
         out[row["currency"].upper()] += int(row[amount_key])
@@ -125,3 +127,16 @@ def monthly_equivalent_minor(amount_minor: int, cycle: str, cycle_days: int | No
 
 def annual_equivalent_minor(amount_minor: int, cycle: str, cycle_days: int | None = None) -> int:
     return monthly_equivalent_minor(amount_minor, cycle, cycle_days) * 12
+
+
+def ip_change_totals(rows: Iterable[dict]) -> dict[str, int]:
+    """All IP change fees, including prepaid wallet consumption."""
+    totals: dict[str, int] = defaultdict(int)
+    for row in rows:
+        if row.get("kind") in {"ip_change", "ip_change_balance"}:
+            totals[row["currency"].upper()] += int(row["amount_minor"])
+    return dict(totals)
+
+
+def payment_kind_label(row: dict) -> str:
+    return {"ip_change": "Смена IP", "ip_change_balance": "Смена IP · с баланса"}.get(row.get("kind"), "")

@@ -9,7 +9,7 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import __version__
-from .billing import days_until, money, sum_by_currency
+from .billing import days_until, money, sum_by_currency, ip_change_totals
 from .config import Settings
 from .db import Database
 from .monitoring import probe_host
@@ -208,11 +208,16 @@ class Notifier:
         totals = sum_by_currency(paid)
         emojis = self.db.get_emojis()
         lines = [f"{e(emojis, 'reports')} <b>Отчёт за {prev_start.strftime('%m.%Y')}</b>", "", f"Оплат: <b>{len(paid)}</b>"]
-        for cur in ("RUB", "EUR", "USD"):
+        for cur in ("RUB", "EUR", "USD") + tuple(sorted(set(totals) - {"RUB", "EUR", "USD"})):
             if totals.get(cur):
                 lines.append(f"• {money(totals[cur], cur)}")
         if not totals:
             lines.append("• 0")
+        ip_totals = ip_change_totals(paid)
+        if ip_totals:
+            lines += ["", "<b>Смена IP (включая общий баланс)</b>"]
+            lines.extend(f"• {money(amount, cur)}" for cur, amount in sorted(ip_totals.items()))
+            lines.append("Не прибавляется повторно к сумме оплат.")
         lines += ["", f"Активных серверов: <b>{len(self.db.list_servers())}</b>"]
         self.db.enqueue_outbox(key, "monthly", "\n".join(lines))
 
@@ -357,20 +362,28 @@ class Notifier:
     async def _check_one_server(self, s: dict, sem: asyncio.Semaphore):
         async with sem:
             ok, details = await self._probe(s)
-        _, transition = self.db.update_monitor_result(s["id"], ok)
+        secondary = bool(s.get("secondary_probe"))
+        current = self.db.get_server(s["id"])
+        if not current or not current.get("active") or not current.get("monitor_enabled") or current.get("deleted_at") or current.get("archived_at"):
+            return
+        if secondary and not self.db.monitor_secondary():
+            return
+        if current.get("ip_secondary" if secondary else "ip") != s.get("ip"):
+            return
+        _, transition = self.db.update_monitor_result(s["id"], ok, secondary)
         if not transition:
             return
         emojis = self.db.get_emojis()
         probe_summary = self._probe_summary(details)
         target = str(s.get("ip") or "")
         resolved = details.get("resolved_ip") or ""
-        address = h(target)
+        address = ("Доп. DNS/IP: " if secondary else "Основной DNS/IP: ") + h(target)
         if resolved and resolved != target:
             address += f" → {h(resolved)}"
 
         if transition == "down":
             text = (
-                f"{e(emojis, 'status_down')} <b>СЕРВЕР НЕДОСТУПЕН</b>\n\n"
+                f"{e(emojis, 'status_down')} <b>АДРЕС НЕДОСТУПЕН</b>\n\n"
                 f"{e(emojis, 'server')} <b>{h(s['name'])}</b>\n"
                 f"{e(emojis, 'ip')} <code>{address}</code>\n"
                 f"Хостер: {h(s.get('provider') or '-')}\n\n"
@@ -379,16 +392,16 @@ class Notifier:
             )
         else:
             text = (
-                f"{e(emojis, 'status_up')} <b>СЕРВЕР ВОССТАНОВЛЕН</b>\n\n"
+                f"{e(emojis, 'status_up')} <b>АДРЕС ВОССТАНОВЛЕН</b>\n\n"
                 f"{e(emojis, 'server')} <b>{h(s['name'])}</b>\n"
                 f"{e(emojis, 'ip')} <code>{address}</code>\n"
                 f"Хостер: {h(s.get('provider') or '-')}\n\n"
-                "Сервер снова отвечает.\n"
+                "Адрес снова отвечает.\n"
                 f"{probe_summary}"
             )
-        state = self.db.monitor_state(s["id"])
+        state = self.db.monitor_state(s["id"], secondary)
         change = state.get("last_change") or datetime.now(self.tz).isoformat()
-        event_key = f"monitor:{s['id']}:{transition}:{change}"
+        event_key = f"monitor:{s['id']}:{int(secondary)}:{transition}:{change}"
         self.db.enqueue_outbox(event_key, f"monitor:{transition}", text, server_id=s["id"])
 
     async def check_availability(self, now: datetime):
@@ -399,6 +412,10 @@ class Notifier:
             return
         self._last_monitor_run = current
         servers = self.db.monitored_servers()
+        primary = [s for s in servers if s.get("ip")]
+        if self.db.monitor_secondary():
+            primary += [dict(s, ip=s["ip_secondary"], secondary_probe=True) for s in servers if s.get("ip_secondary")]
+        servers = primary
         sem = asyncio.Semaphore(self._monitor_parallel)
         results = await asyncio.gather(*(self._check_one_server(s, sem) for s in servers), return_exceptions=True)
         for result in results:

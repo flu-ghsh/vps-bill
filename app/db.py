@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .default_emojis import DEFAULT_CUSTOM_EMOJIS
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 14
 
 SCHEMA = r'''
 PRAGMA foreign_keys=ON;
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS servers (
   active INTEGER NOT NULL DEFAULT 1,
   notes TEXT NOT NULL DEFAULT '',
   ip TEXT NOT NULL DEFAULT '',
+  ip_secondary TEXT NOT NULL DEFAULT '',
   country TEXT NOT NULL DEFAULT '',
   purpose TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '',
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS payments (
   due_date TEXT NOT NULL,
   paid_at TEXT NOT NULL,
   next_due TEXT NOT NULL,
-  note TEXT NOT NULL DEFAULT ''
+  note TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'payment'
 );
 CREATE INDEX IF NOT EXISTS idx_payments_paid ON payments(paid_at);
 CREATE TABLE IF NOT EXISTS daily_rate_history (
@@ -99,6 +101,14 @@ CREATE TABLE IF NOT EXISTS monitor_state (
   last_check TEXT,
   last_change TEXT
 );
+CREATE TABLE IF NOT EXISTS monitor_state_secondary (
+  server_id INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+  is_down INTEGER NOT NULL DEFAULT 0,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  last_check TEXT,
+  last_change TEXT
+);
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   event_key TEXT NOT NULL UNIQUE,
@@ -133,6 +143,12 @@ CREATE TABLE IF NOT EXISTS provider_balances (
   balance_updated_at TEXT NOT NULL,
   PRIMARY KEY(provider, currency)
 );
+CREATE TABLE IF NOT EXISTS provider_ip_fees (
+  provider TEXT NOT NULL COLLATE NOCASE,
+  currency TEXT NOT NULL,
+  amount_minor INTEGER NOT NULL CHECK(amount_minor >= 0),
+  PRIMARY KEY(provider, currency)
+);
 CREATE TABLE IF NOT EXISTS provider_settings (
   provider TEXT PRIMARY KEY COLLATE NOCASE,
   cabinet_url TEXT NOT NULL DEFAULT '',
@@ -149,6 +165,7 @@ DEFAULT_SETTINGS = {
     "report_minute": "0",
     "billing_cycles": "weekly,monthly,quarterly,yearly",
     "monitoring_enabled": "0",
+    "monitor_secondary": "0",
     "monitor_interval": "180",
     "monitor_failures": "3",
     "monitor_recovery": "2",
@@ -199,6 +216,7 @@ class Database:
             existing = {str(r[1]) for r in c.execute("PRAGMA table_info(servers)").fetchall()}
             additions = {
                 "ip": "TEXT NOT NULL DEFAULT ''",
+                "ip_secondary": "TEXT NOT NULL DEFAULT ''",
                 "country": "TEXT NOT NULL DEFAULT ''",
                 "purpose": "TEXT NOT NULL DEFAULT ''",
                 "tags": "TEXT NOT NULL DEFAULT ''",
@@ -214,6 +232,8 @@ class Database:
                 if column not in existing:
                     c.execute(f"ALTER TABLE servers ADD COLUMN {column} {ddl}")
             c.execute("CREATE INDEX IF NOT EXISTS idx_servers_deleted ON servers(deleted_at)")
+            if 'kind' not in {r[1] for r in c.execute("PRAGMA table_info(payments)")}:
+                c.execute("ALTER TABLE payments ADD COLUMN kind TEXT NOT NULL DEFAULT 'payment'")
             # Existing balance-mode VPS start daily usage accounting from upgrade day.
             # Never fabricate historical daily rates that were not tracked before v2.5.33.
             c.execute(
@@ -400,6 +420,7 @@ class Database:
                 ).fetchone()
                 if not used:
                     c.execute("DELETE FROM provider_settings WHERE lower(trim(provider))=lower(trim(?))", (provider,))
+                    c.execute("DELETE FROM provider_ip_fees WHERE lower(trim(provider))=lower(trim(?))", (provider,))
         return count
 
     def list_servers(self, active_only: bool = True) -> list[dict]:
@@ -489,7 +510,7 @@ class Database:
             c.execute("UPDATE servers SET next_due=?, updated_at=? WHERE id=?", (next_due, now_iso(), server_id))
 
     def update_server_field(self, server_id: int, field: str, value: str) -> None:
-        allowed = {"name", "ip", "country", "purpose", "tags", "notes"}
+        allowed = {"name", "ip", "ip_secondary", "country", "purpose", "tags", "notes"}
         if field not in allowed:
             raise ValueError("Недопустимое поле")
         value = (value or "").strip()
@@ -503,6 +524,11 @@ class Database:
                     parts.append(tag[:32])
             value = ",".join(parts[:12])
         with self.conn() as c:
+            if field in {"ip", "ip_secondary"}:
+                previous = c.execute(f"SELECT {field} FROM servers WHERE id=?", (server_id,)).fetchone()
+                if previous and previous[0] != value:
+                    table = "monitor_state_secondary" if field == "ip_secondary" else "monitor_state"
+                    c.execute(f"DELETE FROM {table} WHERE server_id=?", (server_id,))
             c.execute(f"UPDATE servers SET {field}=?, updated_at=? WHERE id=?", (value, now_iso(), server_id))
 
     def update_server_tariff(
@@ -722,6 +748,67 @@ class Database:
             raise
         finally:
             c.close()
+
+    def provider_ip_fee(self, provider: str, currency: str, connection=None) -> int | None:
+        def query(c):
+            row = c.execute("SELECT amount_minor FROM provider_ip_fees WHERE provider=? AND currency=?",
+                            (provider.strip(), currency.upper())).fetchone()
+            return int(row[0]) if row else None
+        if connection is not None:
+            return query(connection)
+        with self.conn() as c:
+            return query(c)
+
+    def set_provider_ip_fee(self, provider: str, currency: str, amount_minor: int | None) -> None:
+        provider, currency = provider.strip(), currency.upper()
+        if not provider or not currency:
+            raise ValueError("Хостер или валюта не указаны")
+        if amount_minor is not None and (not isinstance(amount_minor, int) or not 0 <= amount_minor <= 10**15):
+            raise ValueError("Некорректная стоимость смены IP")
+        with self.conn() as c:
+            if amount_minor is None:
+                c.execute("DELETE FROM provider_ip_fees WHERE provider=? AND currency=?", (provider, currency))
+            else:
+                c.execute("INSERT INTO provider_ip_fees(provider,currency,amount_minor) VALUES(?,?,?) "
+                          "ON CONFLICT(provider,currency) DO UPDATE SET amount_minor=excluded.amount_minor",
+                          (provider, currency, amount_minor))
+
+    def record_ip_change(self, server_id: int, token: str, *, provider: str, currency: str,
+                         amount_minor: int, from_balance: bool = False) -> bool:
+        """Record one confirmed fee, atomically with optional wallet debit.
+
+        A durable event key prevents replay even after deletion of the history row.
+        No rental payment or address change is performed.
+        """
+        if not token or len(token) > 64:
+            raise ValueError("Некорректное подтверждение")
+        today = date.today()
+        with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            key = 'ip_change:' + token
+            if c.execute("SELECT 1 FROM app_events WHERE event_key=?", (key,)).fetchone():
+                return False
+            srv = c.execute("SELECT * FROM servers WHERE id=? AND active=1 AND deleted_at IS NULL AND archived_at IS NULL",
+                            (server_id,)).fetchone()
+            if not srv or srv['provider'] != provider or srv['currency'] != currency:
+                raise ValueError("Карточка VPS изменилась. Откройте её заново.")
+            if self.provider_ip_fee(provider, currency, c) != amount_minor or amount_minor < 0:
+                raise ValueError("Стоимость изменилась. Откройте карточку заново.")
+            if from_balance:
+                account = self.provider_balance(provider, currency, today, c)
+                if account is None or account['remaining_minor'] < amount_minor:
+                    raise ValueError("Недостаточно средств на общем балансе")
+                if amount_minor:
+                    balance = account['remaining_minor'] - amount_minor
+                    c.execute("UPDATE provider_balances SET balance_minor=?,balance_updated_at=? WHERE provider=? AND currency=?",
+                              (balance, now_iso(), provider, currency))
+                    self._update_provider_due(c, provider, currency, balance, today)
+            c.execute("INSERT INTO payments(server_id,amount_minor,currency,due_date,paid_at,next_due,note,kind) VALUES(?,?,?,?,?,?,?,?)",
+                      (server_id, amount_minor, currency, today.isoformat(), now_iso(), srv['next_due'],
+                       'Смена IP (с общего баланса)' if from_balance else 'Смена IP',
+                       'ip_change_balance' if from_balance else 'ip_change'))
+            c.execute("INSERT INTO app_events(event_key,created_at) VALUES(?,?)", (key, now_iso()))
+            return True
 
     def get_payment(self, payment_id: int) -> dict | None:
         with self.conn() as c:
@@ -1022,6 +1109,15 @@ class Database:
             else:
                 c.execute("DELETE FROM provider_settings WHERE provider=? COLLATE NOCASE", (name,))
 
+    def monitor_secondary(self) -> bool:
+        return self.get_setting("monitor_secondary", "0") == "1"
+
+    def set_monitor_secondary(self, enabled: bool) -> None:
+        self.set_setting("monitor_secondary", "1" if enabled else "0")
+        if not enabled:
+            with self.conn() as c:
+                c.execute("DELETE FROM monitor_state_secondary")
+
     def monitoring_enabled(self) -> bool:
         return self.get_setting("monitoring_enabled", "0") == "1"
 
@@ -1078,6 +1174,7 @@ class Database:
                 cur = c.execute("UPDATE servers SET provider=?,updated_at=? WHERE provider=? COLLATE NOCASE",
                                 (new,now_iso(),old))
                 c.execute("UPDATE provider_balances SET provider=? WHERE provider=? COLLATE NOCASE",(new,old))
+                c.execute("UPDATE provider_ip_fees SET provider=? WHERE provider=? COLLATE NOCASE",(new,old))
                 return int(cur.rowcount)
         with self.conn() as c:
             # Settle both accounts while their original server memberships still apply.
@@ -1104,6 +1201,10 @@ class Database:
                               (total,now_iso(),new,currency))
                     c.execute("DELETE FROM provider_balances WHERE provider=? COLLATE NOCASE AND currency=?",(old,currency))
                 self._update_provider_due(c,new,currency,total,date.today())
+            # Existing destination fees win when two hosters are merged.
+            c.execute("INSERT OR IGNORE INTO provider_ip_fees(provider,currency,amount_minor) "
+                      "SELECT ?,currency,amount_minor FROM provider_ip_fees WHERE provider=?", (new, old))
+            c.execute("DELETE FROM provider_ip_fees WHERE provider=?", (old,))
             link = c.execute("SELECT cabinet_url FROM provider_settings WHERE provider=? COLLATE NOCASE",(old,)).fetchone()
             target_link = c.execute("SELECT cabinet_url FROM provider_settings WHERE provider=? COLLATE NOCASE",(new,)).fetchone()
             if link:
@@ -1365,16 +1466,16 @@ class Database:
 
     def enable_monitoring_for_all_with_ip(self) -> tuple[int, int]:
         with self.conn() as c:
-            total = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND trim(ip)<>''").fetchone()[0])
-            already = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND trim(ip)<>'' AND monitor_enabled=1").fetchone()[0])
-            c.execute("UPDATE servers SET monitor_enabled=1, updated_at=? WHERE active=1 AND deleted_at IS NULL AND trim(ip)<>''", (now_iso(),))
+            total = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND (trim(ip)<>'' OR (trim(ip_secondary)<>'' AND (SELECT value FROM app_settings WHERE key='monitor_secondary')='1'))").fetchone()[0])
+            already = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND (trim(ip)<>'' OR (trim(ip_secondary)<>'' AND (SELECT value FROM app_settings WHERE key='monitor_secondary')='1')) AND monitor_enabled=1").fetchone()[0])
+            c.execute("UPDATE servers SET monitor_enabled=1, updated_at=? WHERE active=1 AND deleted_at IS NULL AND (trim(ip)<>'' OR (trim(ip_secondary)<>'' AND (SELECT value FROM app_settings WHERE key='monitor_secondary')='1'))", (now_iso(),))
         return total, already
 
     def monitoring_all_state(self) -> tuple[str, int, int]:
         """Return (state, total_with_ip, monitored_with_ip)."""
         with self.conn() as c:
-            total = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND trim(ip)<>''").fetchone()[0])
-            monitored = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND trim(ip)<>'' AND monitor_enabled=1").fetchone()[0])
+            total = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND (trim(ip)<>'' OR (trim(ip_secondary)<>'' AND (SELECT value FROM app_settings WHERE key='monitor_secondary')='1'))").fetchone()[0])
+            monitored = int(c.execute("SELECT COUNT(*) FROM servers WHERE active=1 AND deleted_at IS NULL AND (trim(ip)<>'' OR (trim(ip_secondary)<>'' AND (SELECT value FROM app_settings WHERE key='monitor_secondary')='1')) AND monitor_enabled=1").fetchone()[0])
         if total == 0:
             return "none", 0, 0
         if monitored == 0:
@@ -1385,20 +1486,21 @@ class Database:
 
     def monitored_servers(self) -> list[dict]:
         with self.conn() as c:
-            rows = c.execute("SELECT * FROM servers WHERE active=1 AND deleted_at IS NULL AND monitor_enabled=1 AND trim(ip)<>'' ORDER BY id").fetchall()
+            rows = c.execute("SELECT * FROM servers WHERE active=1 AND deleted_at IS NULL AND monitor_enabled=1 AND (trim(ip)<>'' OR (trim(ip_secondary)<>'' AND (SELECT value FROM app_settings WHERE key='monitor_secondary')='1')) ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
     def toggle_server_monitoring(self, server_id: int) -> bool:
         with self.conn() as c:
-            row = c.execute("SELECT ip,monitor_enabled FROM servers WHERE id=? AND deleted_at IS NULL", (server_id,)).fetchone()
+            row = c.execute("SELECT ip,ip_secondary,monitor_enabled FROM servers WHERE id=? AND deleted_at IS NULL", (server_id,)).fetchone()
             if not row:
                 raise ValueError("Сервер не найден")
-            if not str(row["ip"] or "").strip():
+            if not str(row["ip"] or "").strip() and not (self.monitor_secondary() and str(row["ip_secondary"] or "").strip()):
                 raise ValueError("Сначала укажите DNS/IP")
             value = 0 if bool(row["monitor_enabled"]) else 1
             c.execute("UPDATE servers SET monitor_enabled=?, updated_at=? WHERE id=?", (value, now_iso(), server_id))
             if not value:
                 c.execute("DELETE FROM monitor_state WHERE server_id=?", (server_id,))
+                c.execute("DELETE FROM monitor_state_secondary WHERE server_id=?", (server_id,))
             return bool(value)
 
     def down_monitored_servers(self) -> list[dict]:
@@ -1407,20 +1509,33 @@ class Database:
             rows = c.execute(
                 "SELECT s.* FROM servers s "
                 "JOIN monitor_state m ON m.server_id=s.id "
-                "WHERE s.deleted_at IS NULL AND s.monitor_enabled=1 "
+                "WHERE s.active=1 AND s.archived_at IS NULL AND s.deleted_at IS NULL AND s.monitor_enabled=1 "
                 "AND trim(COALESCE(s.ip,''))<>'' AND m.is_down=1 "
                 "ORDER BY lower(s.name), s.id"
             ).fetchall()
-        return [dict(r) for r in rows]
+            result = [dict(r) for r in rows]
+            if self.monitor_secondary():
+                secondary_rows = c.execute("SELECT s.* FROM servers s JOIN monitor_state_secondary m ON m.server_id=s.id WHERE s.active=1 AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.monitor_enabled=1 AND trim(s.ip_secondary)<>'' AND m.is_down=1").fetchall()
+                for row in secondary_rows:
+                    item = dict(row)
+                    existing = next((x for x in result if x['id'] == item['id']), None)
+                    if existing:
+                        existing['name'] += ' · оба адреса'
+                    else:
+                        item['name'] += ' · доп. DNS/IP'
+                        result.append(item)
+            return result
 
-    def monitor_state(self, server_id: int) -> dict:
+    def monitor_state(self, server_id: int, secondary: bool = False) -> dict:
+        table = "monitor_state_secondary" if secondary else "monitor_state"
         with self.conn() as c:
-            row = c.execute("SELECT * FROM monitor_state WHERE server_id=?", (server_id,)).fetchone()
+            row = c.execute(f"SELECT * FROM {table} WHERE server_id=?", (server_id,)).fetchone()
         return dict(row) if row else {"server_id": server_id, "is_down": 0, "fail_count": 0, "success_count": 0, "last_check": None, "last_change": None}
 
-    def update_monitor_result(self, server_id: int, ok: bool) -> tuple[bool, str | None]:
+    def update_monitor_result(self, server_id: int, ok: bool, secondary: bool = False) -> tuple[bool, str | None]:
         """Return (is_down, transition) where transition is 'down', 'up', or None."""
-        st = self.monitor_state(server_id)
+        table = "monitor_state_secondary" if secondary else "monitor_state"
+        st = self.monitor_state(server_id, secondary)
         was_down = bool(st.get("is_down"))
         fails = int(st.get("fail_count") or 0)
         successes = int(st.get("success_count") or 0)
@@ -1444,8 +1559,8 @@ class Database:
         ts = now_iso()
         with self.conn() as c:
             c.execute(
-                "INSERT INTO monitor_state(server_id,is_down,fail_count,success_count,last_check,last_change) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(server_id) DO UPDATE SET is_down=excluded.is_down, fail_count=excluded.fail_count, success_count=excluded.success_count, last_check=excluded.last_check, last_change=CASE WHEN excluded.is_down<>monitor_state.is_down THEN excluded.last_check ELSE monitor_state.last_change END",
+                f"INSERT INTO {table}(server_id,is_down,fail_count,success_count,last_check,last_change) VALUES(?,?,?,?,?,?) "
+                f"ON CONFLICT(server_id) DO UPDATE SET is_down=excluded.is_down, fail_count=excluded.fail_count, success_count=excluded.success_count, last_check=excluded.last_check, last_change=CASE WHEN excluded.is_down<>{table}.is_down THEN excluded.last_check ELSE {table}.last_change END",
                 (server_id, 1 if is_down else 0, fails, successes, ts, ts if transition else st.get("last_change")),
             )
         return bool(is_down), transition

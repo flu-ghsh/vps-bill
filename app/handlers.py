@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from uuid import uuid4
+from decimal import InvalidOperation
 
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -14,9 +17,10 @@ from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, InlineK
 
 from . import __version__
 from .backup_archive import create_backup_archive, delete_old_backup_files
-from .billing import annual_equivalent_minor, cycle_label, money, monthly_equivalent_minor, next_due, parse_amount_minor, sum_by_currency
+from .billing import annual_equivalent_minor, cycle_label, money, monthly_equivalent_minor, next_due, parse_amount_minor, sum_by_currency, ip_change_totals, payment_kind_label
 from .config import Settings
 from .db import Database
+from .monitor_report import render_report
 from .monitoring import ping_probe, normalize_target, resolve_target, card_address_suffix
 from .updates import changelog_to_telegram_html, create_update_request, is_newer, latest_release
 from .ui import (
@@ -137,6 +141,14 @@ class ReportScheduleInput(StatesGroup):
     waiting = State()
 
 
+class ProviderIpFeeInput(StatesGroup):
+    waiting = State()
+
+
+class IpChangeConfirm(StatesGroup):
+    waiting = State()
+
+
 class ProviderUrlInput(StatesGroup):
     waiting = State()
 
@@ -214,7 +226,7 @@ class BotHandlers:
         next_month = date(month_start.year + 1, 1, 1) if month_start.month == 12 else date(month_start.year, month_start.month + 1, 1)
         paid = self.db.payments_between(month_start.isoformat(), next_month.isoformat())
         totals = sum_by_currency(paid)
-        order = ("RUB", "EUR", "USD")
+        order = ("RUB", "EUR", "USD") + tuple(sorted(set(totals) - {"RUB", "EUR", "USD"}))
         spent = " · ".join(money(totals[cur], cur) for cur in order if totals.get(cur)) or "0"
         text = (
             f"{e(emojis, 'brand')} <b>VPS BILL</b>\n\n"
@@ -278,9 +290,10 @@ class BotHandlers:
         r.message.register(self.reminder_time_input, ReminderTimeInput.waiting)
         r.callback_query.register(self.reports_page, F.data == "settings:reports")
         r.callback_query.register(self.monitoring_page, F.data == "settings:monitoring")
+        r.callback_query.register(self.monitor_secondary_toggle, F.data == "monitor:secondary")
         r.callback_query.register(self.monitor_global_toggle, F.data == "monitor:global")
         r.callback_query.register(self.monitor_enable_all, F.data == "monitor:enableall")
-        r.callback_query.register(self.monitor_check_now, F.data == "monitor:checknow")
+        r.callback_query.register(self.monitor_check_now, (F.data == "monitor:checknow") | (F.data == "monitor:refresh"))
         r.callback_query.register(self.monitor_method_set, F.data.startswith("monitor:method:"))
         r.callback_query.register(self.monitor_tcp_port_start, F.data == "monitor:tcpport")
         r.callback_query.register(self.monitor_tcp_port_cancel, F.data == "monitor:tcpport:cancel")
@@ -327,6 +340,11 @@ class BotHandlers:
         r.callback_query.register(self.provider_url_start, F.data.startswith("dict:url:"))
         r.message.register(self.provider_url_input, ProviderUrlInput.waiting)
 
+        r.callback_query.register(self.provider_ip_fee_start, F.data.startswith("ipfee:edit:"))
+        r.message.register(self.provider_ip_fee_input, ProviderIpFeeInput.waiting)
+        r.callback_query.register(self.ip_change_open, F.data.startswith("ipchange:open:"))
+        r.callback_query.register(self.ip_change_confirm, F.data.startswith("ipchange:confirm:"))
+        r.callback_query.register(self.ip_change_cancel, F.data.startswith("ipchange:cancel:"))
         r.callback_query.register(self.paid, F.data.startswith("paid:"))
         r.callback_query.register(self.host_balance_action, F.data.startswith("hostbalance:"))
         r.callback_query.register(self.balance_topup_start, F.data.startswith("balance:topup:"))
@@ -458,7 +476,12 @@ class BotHandlers:
 
     async def _server_card(self, server: dict, emojis: dict[str, str]) -> str:
         display = dict(server)
+        display["ip_change_fee"] = self.db.provider_ip_fee(server["provider"], server["currency"])
         display["address_suffix"] = await card_address_suffix(str(server.get("ip") or ""))
+        if self.db.monitor_secondary():
+            display["secondary_suffix"] = await card_address_suffix(str(server.get("ip_secondary") or ""))
+        else:
+            display.pop("ip_secondary", None)
         return server_card(display, emojis)
 
     async def server(self, q: CallbackQuery):
@@ -557,7 +580,7 @@ class BotHandlers:
             grouped = {}
             visible = []
             for payment in payments:
-                if int(payment["server_id"]) not in daily_ids:
+                if payment_kind_label(payment) or int(payment["server_id"]) not in daily_ids:
                     visible.append(payment)
                     continue
                 key = (int(payment["server_id"]), payment["currency"])
@@ -592,6 +615,8 @@ class BotHandlers:
             for payment in batch:
                 paid_at = datetime.fromisoformat(payment["paid_at"]).strftime("%d.%m.%Y")
                 label = f"{str(payment['name'])[:24]} · {paid_at} · {money(payment['amount_minor'], payment['currency'])}"
+                if payment_kind_label(payment):
+                    label = f"IP · {label}"
                 keyboard.append([button(
                     self.emojis, "delete", label,
                     f"payments:item:{payment['id']}:{month:%Y-%m}:{page}", style="danger",
@@ -616,6 +641,7 @@ class BotHandlers:
                 lines.append(
                     f"• {paid_at} · <b>{h(payment['name'])}</b> · "
                     f"{h(money(payment['amount_minor'], payment['currency']))}"
+                    + (f" · {h(payment_kind_label(payment))}" if payment_kind_label(payment) else "")
                 )
             if not payments:
                 lines.append("В этом месяце оплат нет.")
@@ -625,6 +651,7 @@ class BotHandlers:
                     paid_at = datetime.fromisoformat(payment["paid_at"]).strftime("%d.%m.%Y")
                     export.append(
                         f"{paid_at} | {payment['name']} | {money(payment['amount_minor'], payment['currency'])}"
+                        + (f" | {payment_kind_label(payment)}" if payment_kind_label(payment) else "")
                     )
                 await q.message.answer_document(
                     BufferedInputFile(
@@ -680,7 +707,9 @@ class BotHandlers:
             f"{e(self.emojis, 'payments')} <b>Платёж #{payment_id}</b>\n\n"
             f"Сервер: <b>{h(payment['name'])}</b>\n"
             f"Сумма: <b>{h(money(payment['amount_minor'], payment['currency']))}</b>\n"
-            f"Дата: <b>{h(paid_at)}</b>\n\n"
+            f"Дата: <b>{h(paid_at)}</b>\n"
+            + (f"Операция: <b>{h(payment_kind_label(payment))}</b>\n" if payment_kind_label(payment) else "")
+            + "\n"
             "Удаление уберёт запись из истории и аналитики, "
             "но <b>не изменит дату следующей оплаты и баланс VPS</b>."
         )
@@ -790,6 +819,10 @@ class BotHandlers:
             "<b>Эквивалент · ≈ в год</b>",
             *money_lines(annual),
         ]
+        ip_totals = ip_change_totals(paid)
+        if ip_totals:
+            lines += ["", f"{e(emojis, 'ip')} <b>Смена IP · этот месяц</b>", *money_lines(ip_totals),
+                      "Включая списания с баланса; не прибавляется повторно к факту оплат."]
         if overdue:
             lines += ["", f"{e(emojis, 'status_overdue')} <b>Просрочено</b>", *money_lines(od)]
         if providers:
@@ -925,6 +958,7 @@ class BotHandlers:
         value = items[idx]
         provider_url = self.db.provider_url(value) if kind == "provider" else ""
         extra = ""
+        fee_targets = []
         if kind == "provider":
             if provider_url:
                 provider_link = f'<a href="{h(provider_url)}">открыть</a>'
@@ -941,10 +975,23 @@ class BotHandlers:
                     f"\nВсе VPS в сутки: <b>{money(daily,acc['currency'])}</b>"
                     f"\nХватит примерно на: <b>{days} дн.</b>"
                 )
-            extra = f"\nСсылка на ЛК: {provider_link}" + ''.join(balance_lines)
+            by_currency = {}
+            for srv in self.db.list_servers():
+                if srv['provider'].casefold() == value.casefold():
+                    by_currency.setdefault(srv['currency'], srv)
+            fee_targets = [by_currency[cur] for cur in sorted(by_currency)]
+            fees = []
+            for target in fee_targets:
+                cur = target['currency']
+                amount = self.db.provider_ip_fee(value, cur)
+                fees.append(f"{h(cur)}: <b>{h(money(amount, cur) if amount is not None else 'не задана')}</b>")
+            extra = f"\nСсылка на ЛК: {provider_link}"
+            if fees:
+                extra += f"\n{e(self.emojis, 'ip')} Смена IP: " + " · ".join(fees)
+            extra += ''.join(balance_lines)
         await q.message.edit_text(
             f"<b>{h(self._dictionary_title(kind))}</b>\n\nТекущее значение: <b>{h(value)}</b>{extra}",
-            reply_markup=dictionary_edit_keyboard(kind, idx, self.emojis, provider_url, accounts if kind == "provider" else None),
+            reply_markup=dictionary_edit_keyboard(kind, idx, self.emojis, provider_url, accounts if kind == "provider" else None, fee_targets),
             disable_web_page_preview=True,
         )
 
@@ -1068,6 +1115,117 @@ class BotHandlers:
             f"Обновлено VPS: <b>{changed}</b>",
             reply_markup=dictionaries_keyboard(self.emojis),
         )
+
+    async def provider_ip_fee_start(self, q: CallbackQuery, state: FSMContext):
+        try:
+            sid = int(q.data.rsplit(":", 1)[1])
+        except ValueError:
+            return await q.answer("VPS не найден", show_alert=True)
+        srv = self.db.get_server(sid)
+        if not srv or not srv['active'] or srv['deleted_at'] or srv['archived_at']:
+            return await q.answer("VPS не найден. Откройте список хостеров заново.", show_alert=True)
+        provider, cur = srv['provider'], srv['currency']
+        fee = self.db.provider_ip_fee(provider, cur)
+        await state.clear()
+        await state.update_data(ipfee_sid=sid, ipfee_provider=provider, ipfee_currency=cur)
+        await state.set_state(ProviderIpFeeInput.waiting)
+        await q.answer()
+        await q.message.edit_text(
+            f"{e(self.emojis, 'ip')} <b>Стоимость смены IP</b>\n\n"
+            f"Хостер: <b>{h(provider)}</b>\nВалюта: <b>{h(cur)}</b>\n"
+            f"Сейчас: <b>{h(money(fee, cur) if fee is not None else 'не задана')}</b>\n\n"
+            "Введите стоимость одной смены IP. 0 — бесплатно, - — удалить тариф.\n"
+            "Тариф действует для всех VPS этого хостера в данной валюте.",
+            reply_markup=cancel_keyboard(self.emojis))
+
+    async def provider_ip_fee_input(self, m: Message, state: FSMContext):
+        data = await state.get_data()
+        srv = self.db.get_server(data['ipfee_sid'])
+        provider, cur = data['ipfee_provider'], data['ipfee_currency']
+        if not srv or not srv['active'] or srv['deleted_at'] or srv['archived_at'] or srv['provider'] != provider or srv['currency'] != cur:
+            await state.clear()
+            return await m.answer("Хостер изменился. Откройте справочник заново.", reply_markup=dictionaries_keyboard(self.emojis))
+        raw = str(m.text or "").strip()
+        try:
+            amount = None if raw == '-' else parse_amount_minor(raw)
+            self.db.set_provider_ip_fee(provider, cur, amount)
+        except (ValueError, InvalidOperation, OverflowError):
+            return await m.answer("Введите корректную неотрицательную сумму или - для удаления.", reply_markup=cancel_keyboard(self.emojis))
+        await state.clear()
+        label = money(amount, cur) if amount is not None else "не задана"
+        await m.answer(f"{e(self.emojis, 'success')} <b>Стоимость смены IP сохранена</b>\n\n"
+                       f"{h(provider)} · {h(label)}", reply_markup=dictionaries_keyboard(self.emojis))
+
+    async def ip_change_open(self, q: CallbackQuery, state: FSMContext):
+        try:
+            sid = int(q.data.rsplit(":", 1)[1])
+        except ValueError:
+            return await q.answer("VPS не найден", show_alert=True)
+        srv = self.db.get_server(sid)
+        if not srv or not srv['active'] or srv['deleted_at'] or srv['archived_at']:
+            return await q.answer("VPS не активен", show_alert=True)
+        provider, cur = srv['provider'], srv['currency']
+        amount = self.db.provider_ip_fee(provider, cur)
+        if amount is None:
+            return await q.answer("Сначала задайте стоимость: Настройки → Справочники → Хостеры.", show_alert=True)
+        token = uuid4().hex
+        await state.clear()
+        await state.update_data(ipchange_token=token, ipchange_sid=sid, ipchange_provider=provider,
+                                ipchange_currency=cur, ipchange_amount=amount)
+        await state.set_state(IpChangeConfirm.waiting)
+        account = self.db.provider_balance(provider, cur)
+        text = (f"{e(self.emojis, 'ip')} <b>Смена IP</b>\n\n"
+                f"VPS: <b>{h(srv['name'])}</b>\nХостер: <b>{h(provider)}</b>\n"
+                f"Стоимость: <b>{h(money(amount, cur))}</b>\n\n"
+                "Записать операцию в историю? DNS/IP и тариф аренды не изменятся.")
+        rows = []
+        if account is not None and amount:
+            text += f"\n\nОбщий баланс: <b>{h(money(account['remaining_minor'], cur))}</b>"
+            if account['remaining_minor'] >= amount:
+                rows.append([button(self.emojis, 'payments', 'Списать с баланса', f'ipchange:confirm:{token}:balance', style='success')])
+            else:
+                text += "\nНа балансе недостаточно средств."
+        rows.append([button(self.emojis, 'paid', 'Оплачено отдельно' if account is not None and amount else 'Подтвердить',
+                            f'ipchange:confirm:{token}:direct', style='success')])
+        rows.append([button(self.emojis, 'cancel', 'Отмена', f'ipchange:cancel:{token}')])
+        await q.answer()
+        await q.message.edit_text(text, reply_markup=kb(rows))
+
+    async def ip_change_confirm(self, q: CallbackQuery, state: FSMContext):
+        parts = str(q.data or '').split(':')
+        data = await state.get_data()
+        if len(parts) != 4 or parts[2] != data.get('ipchange_token') or parts[3] not in {'direct', 'balance'}:
+            return await q.answer("Подтверждение устарело или операция уже записана.", show_alert=True)
+        sid, token = data['ipchange_sid'], parts[2]
+        try:
+            created = self.db.record_ip_change(sid, token, provider=data['ipchange_provider'],
+                currency=data['ipchange_currency'], amount_minor=data['ipchange_amount'], from_balance=parts[3] == 'balance')
+        except ValueError as exc:
+            return await q.answer(str(exc), show_alert=True)
+        await state.clear()
+        if not created:
+            return await q.answer("Операция уже записана.", show_alert=True)
+        await q.answer("Смена IP записана")
+        srv = self.db.get_server(sid)
+        if not srv:
+            return await q.message.edit_text("Операция записана.", reply_markup=back_main(self.emojis))
+        await q.message.edit_text(f"{e(self.emojis, 'success')} <b>Смена IP записана</b> · "
+                                  f"{h(money(data['ipchange_amount'], data['ipchange_currency']))}\n\n"
+                                  + await self._server_card(srv, self.emojis),
+                                  reply_markup=server_buttons(sid, self.emojis, balance_mode=srv['billing_mode']=='balance'))
+
+    async def ip_change_cancel(self, q: CallbackQuery, state: FSMContext):
+        data = await state.get_data()
+        if str(q.data or '').rsplit(':', 1)[-1] != data.get('ipchange_token'):
+            return await q.answer("Подтверждение устарело", show_alert=True)
+        sid = data['ipchange_sid']
+        await state.clear()
+        srv = self.db.get_server(sid)
+        await q.answer("Отменено")
+        if not srv:
+            return await q.message.edit_text("VPS не найден", reply_markup=back_main(self.emojis))
+        await q.message.edit_text(await self._server_card(srv, self.emojis),
+                                  reply_markup=server_buttons(sid, self.emojis, balance_mode=srv['billing_mode']=='balance'))
 
     async def provider_url_start(self, q: CallbackQuery, state: FSMContext):
         await q.answer()
@@ -1551,7 +1709,7 @@ class BotHandlers:
         )
         await q.message.edit_text(
             text,
-            reply_markup=monitoring_settings_keyboard(enabled, interval, failures, recovery, all_state, method, tcp_port, self.emojis),
+            reply_markup=monitoring_settings_keyboard(enabled, interval, failures, recovery, all_state, method, tcp_port, self.emojis, secondary_enabled=self.db.monitor_secondary()),
         )
 
     async def monitor_check_now(self, q: CallbackQuery):
@@ -1578,26 +1736,46 @@ class BotHandlers:
                 except Exception:
                     return "🔴 Ошибка Ping", resolved
 
+        if self.db.monitor_secondary():
+            servers = [item for s in servers for item in ([s, dict(s, ip=s["ip_secondary"], _secondary=True)] if s.get("ip_secondary") else [s])]
         statuses = await asyncio.gather(*(check(s) for s in servers))
-        lines = [f"{e(self.emojis, 'monitor')} <b>Проверка доступности сейчас (Ping)</b>", ""]
-        available = sum(x.startswith("🟢") for x, _ in statuses)
-        unreachable = sum(x.startswith("🔴") for x, _ in statuses)
-        lines.append(f"Доступны: <b>{available}</b> · Ошибки: <b>{unreachable}</b> · Без DNS/IP: <b>{len(servers)-available-unreachable}</b>")
-        lines.append("Не отвечает на Ping не всегда означает, что VPS выключен: ICMP может быть заблокирован.")
-        lines.append("")
-        for server, (status, resolved) in zip(servers, statuses):
-            target = str(server.get('ip') or '-')
-            address = f"{h(target)} → {h(resolved)}" if resolved and resolved != target else h(target)
-            lines.append(f"• <b>{h(server['name'])}</b> ({address}) — {status}")
-        # A Telegram message cannot exceed 4096 characters.
-        message = ""
-        for line in lines:
-            if len(message) + len(line) + 1 > 3800:
-                await q.message.answer(message)
-                message = f"{e(self.emojis, 'monitor')} <b>Проверка доступности — продолжение</b>\n"
-            message += line + "\n"
-        if message.strip():
-            await q.message.answer(message)
+        from aiogram.types import InputRichMessage
+        from aiogram.exceptions import TelegramBadRequest
+        keyboard = kb([[button(self.emojis, "monitor", "Проверить снова", "monitor:refresh", style="primary")]])
+        refresh = q.data == "monitor:refresh"
+        rich, _ = next(render_report(servers, statuses))
+        content = InputRichMessage(html=rich, skip_entity_detection=True)
+        if refresh:
+            try:
+                await q.bot.edit_message_text(chat_id=q.message.chat.id,
+                    message_id=q.message.message_id, rich_message=content,
+                    reply_markup=keyboard)
+                return
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logging.getLogger(__name__).warning("Rich monitor edit rejected: %s", exc)
+        try:
+            await q.bot.send_rich_message(
+                chat_id=q.message.chat.id,
+                message_thread_id=q.message.message_thread_id,
+                rich_message=content, reply_markup=keyboard)
+        except TelegramBadRequest as exc:
+            logging.getLogger(__name__).warning("Rich monitor report rejected: %s", exc)
+            pages = list(render_report(servers, statuses, fallback=True))
+            for i, (_, plain) in enumerate(pages):
+                markup = keyboard if i == len(pages) - 1 else None
+                await q.message.answer(plain, reply_markup=markup, disable_web_page_preview=True)
+        if refresh:
+            # Replacement sent successfully; remove the previous refresh button.
+            try:
+                await q.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+
+    async def monitor_secondary_toggle(self, q: CallbackQuery):
+        self.db.set_monitor_secondary(not self.db.monitor_secondary())
+        await self.monitoring_page(q)
 
     async def monitor_global_toggle(self, q: CallbackQuery):
         enabling = not self.db.monitoring_enabled()
@@ -1700,13 +1878,15 @@ class BotHandlers:
         server = self.db.get_server(sid)
         lines = [f"{e(self.emojis, 'edit')} <b>Данные VPS</b>", "", f"<b>{h(server['name'])}</b>"]
         fields = (("ip", "ip", "DNS/IP"), ("country", "country", "Страна"), ("tags", "tags", "Теги"), ("notes", "notes", "Заметка"))
+        if self.db.monitor_secondary():
+            fields += (("ip_secondary", "ip", "Доп. DNS/IP"),)
         for key, slot, label in fields:
             value = str(server.get(key) or "").strip() or "-"
             if key == "tags" and value != "-":
                 value = " · ".join(x.strip() for x in value.split(",") if x.strip())
             lines.append(f"{e(self.emojis, slot)} {label}: <b>{h(value)}</b>")
         lines.append(f"{e(self.emojis, 'monitor')} Мониторинг: <b>{'ВКЛ' if enabled else 'ВЫКЛ'}</b>")
-        await q.message.edit_text("\n".join(lines), reply_markup=server_details_keyboard(sid, self.emojis, has_ip=True, has_country=bool(str(server.get("country") or "").strip()), has_tags=bool(str(server.get("tags") or "").strip()), has_notes=bool(str(server.get("notes") or "").strip()), monitor_enabled=enabled, balance_mode=str(server.get("billing_mode") or "") == "balance"))
+        await q.message.edit_text("\n".join(lines), reply_markup=server_details_keyboard(sid, self.emojis, secondary_enabled=self.db.monitor_secondary(), has_secondary=bool(server.get("ip_secondary")), has_ip=True, has_country=bool(str(server.get("country") or "").strip()), has_tags=bool(str(server.get("tags") or "").strip()), has_notes=bool(str(server.get("notes") or "").strip()), monitor_enabled=enabled, balance_mode=str(server.get("billing_mode") or "") == "balance"))
 
     def _cleanup_old_backups(self) -> tuple[int, int]:
         """Apply the configured age/count retention policy to local backups."""
@@ -2075,12 +2255,14 @@ class BotHandlers:
             ("tags", "tags", "Теги"),
             ("notes", "notes", "Заметка"),
         )
+        if self.db.monitor_secondary():
+            fields += (("ip_secondary", "ip", "Доп. DNS/IP"),)
         for key, slot, label in fields:
             value = str(server.get(key) or "").strip() or "-"
             if key == "tags" and value != "-":
                 value = " · ".join(x.strip() for x in value.split(",") if x.strip())
             lines.append(f"{e(self.emojis, slot)} {label}: <b>{h(value)}</b>")
-        await q.message.edit_text("\n".join(lines), reply_markup=server_details_keyboard(sid, self.emojis, has_ip=bool(str(server.get("ip") or "").strip()), has_country=bool(str(server.get("country") or "").strip()), has_tags=bool(str(server.get("tags") or "").strip()), has_notes=bool(str(server.get("notes") or "").strip()), monitor_enabled=bool(server.get("monitor_enabled")), balance_mode=str(server.get("billing_mode") or "") == "balance"))
+        await q.message.edit_text("\n".join(lines), reply_markup=server_details_keyboard(sid, self.emojis, secondary_enabled=self.db.monitor_secondary(), has_secondary=bool(server.get("ip_secondary")), has_ip=bool(str(server.get("ip") or "").strip()), has_country=bool(str(server.get("country") or "").strip()), has_tags=bool(str(server.get("tags") or "").strip()), has_notes=bool(str(server.get("notes") or "").strip()), monitor_enabled=bool(server.get("monitor_enabled")), balance_mode=str(server.get("billing_mode") or "") == "balance"))
 
     async def daily_price_open(self, q: CallbackQuery, state: FSMContext):
         sid = int(q.data.rsplit(":", 1)[1])
@@ -2333,11 +2515,12 @@ class BotHandlers:
         labels = {
             "name": "новое имя сервера",
             "ip": "DNS-имя или IP (например, vps.example.com)",
+            "ip_secondary": "дополнительное DNS-имя или IP",
             "country": "страну",
             "tags": "теги через запятую",
             "notes": "заметку",
         }
-        if field not in labels or not self.db.get_server(sid):
+        if field not in labels or not self.db.get_server(sid) or (field == "ip_secondary" and not self.db.monitor_secondary()):
             return await q.answer("Поле недоступно", show_alert=True)
         await state.set_state(EditServerField.waiting)
         await state.update_data(edit_server_id=sid, edit_server_field=field)
@@ -2370,7 +2553,7 @@ class BotHandlers:
         data = await state.get_data()
         sid = int(data.get("edit_server_id", 0) or 0)
         field = str(data.get("edit_server_field") or "")
-        if not sid or field not in {"name", "ip", "country", "tags", "notes", "tag_add"}:
+        if not sid or field not in {"name", "ip", "ip_secondary", "country", "tags", "notes", "tag_add"}:
             await state.clear()
             return await m.answer("Сессия редактирования устарела.", reply_markup=main_menu(self.emojis))
         value = (m.text or "").strip()
@@ -2383,7 +2566,7 @@ class BotHandlers:
                 return await m.answer("Имя сервера нельзя очистить. Введите новое имя.", reply_markup=server_edit_back_keyboard(sid, self.emojis))
         elif value == "-":
             value = ""
-        if field == "ip" and value:
+        if field in {"ip", "ip_secondary"} and value:
             try:
                 value = normalize_target(value)
             except ValueError as exc:

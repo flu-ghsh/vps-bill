@@ -42,7 +42,10 @@ async def resolve_target(target: str, timeout: int) -> str:
     addresses = [r[4][0] for r in records if r[0] in (socket.AF_INET, socket.AF_INET6)]
     if not addresses:
         raise OSError("DNS: no addresses")
-    return next((ip for ip in addresses if valid_ip(ip) and ':' not in ip), addresses[0])
+    selected = min(set(addresses), key=lambda ip: (ipaddress.ip_address(ip).version, int(ipaddress.ip_address(ip)), ip))
+    if len(set(addresses)) > 1:
+        print(f"[DNS] {target}: {', '.join(sorted(set(addresses)))}; selected {selected}", flush=True)
+    return selected
 
 
 async def card_address_suffix(target: str, timeout: int = 3) -> str:

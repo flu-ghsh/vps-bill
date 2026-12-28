@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import unittest
 
 from app.db import Database
+from app.billing import payment_kind_label
 
 
 class Button:
@@ -73,6 +74,7 @@ def load_handler_method(name):
         InlineKeyboardButton=Button, BufferedInputFile=BufferedInputFile,
         date=date, datetime=datetime, timedelta=timedelta,
         button=button,
+        payment_kind_label=payment_kind_label,
         e=lambda _emojis, _slot: "💳",
         h=lambda value: escape(str(value)),
         money=lambda amount, currency: f"{amount / 100:.2f} {currency}",

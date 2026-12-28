@@ -161,13 +161,14 @@ def server_buttons(server_id: int, emojis: dict[str, str], *, balance_mode: bool
         ])
     if balance_mode:
         rows.append([button(emojis, "edit", "Данные", f"details:{server_id}")])
+    rows.append([button(emojis, "ip", "Смена IP", f"ipchange:open:{server_id}")])
     rows.append([button(emojis, "archive", "В архив", f"archiveask:{server_id}")])
     rows.append([button(emojis, "trash", "В корзину", f"trashask:{server_id}", style="danger")])
     rows.append([button(emojis, "back", "К серверам", "servers")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def server_details_keyboard(server_id: int, emojis: dict[str, str], *, has_ip: bool = False, has_country: bool = False, has_tags: bool = False, has_notes: bool = False, monitor_enabled: bool = False, balance_mode: bool = False) -> InlineKeyboardMarkup:
+def server_details_keyboard(server_id: int, emojis: dict[str, str], *, has_ip: bool = False, has_country: bool = False, has_tags: bool = False, has_notes: bool = False, monitor_enabled: bool = False, balance_mode: bool = False, secondary_enabled: bool = False, has_secondary: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [button(emojis, "edit", "Имя", f"editfield:{server_id}:name", style="success")],
         [
@@ -181,7 +182,9 @@ def server_details_keyboard(server_id: int, emojis: dict[str, str], *, has_ip: b
         rows.append([button(emojis, "money", "Стоимость за сутки", f"dailyprice:open:{server_id}", style="success")])
     else:
         rows.append([button(emojis, "money", "Стоимость и период", f"tariff:open:{server_id}", style="success")])
-    if has_ip:
+    if secondary_enabled:
+        rows.insert(2, [button(emojis, "ip", "Доп. DNS/IP", f"editfield:{server_id}:ip_secondary", style="success" if has_secondary else None)])
+    if has_ip or (secondary_enabled and has_secondary):
         rows.append([button(emojis, "monitor", f"Мониторинг: {'ВКЛ' if monitor_enabled else 'ВЫКЛ'}", f"monitor:server:{server_id}", style="success" if monitor_enabled else None)])
     rows.append([button(emojis, "back", "К карточке", f"srvopen:{server_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -238,6 +241,7 @@ def monitoring_settings_keyboard(
     method: str,
     tcp_port: int,
     emojis: dict[str, str],
+    secondary_enabled: bool = False,
 ) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(
         text=f"Алерты: {'ВКЛ' if enabled else 'ВЫКЛ'}",
@@ -245,6 +249,7 @@ def monitoring_settings_keyboard(
         style="success" if enabled else None,
     )]]
 
+    rows.append([button(emojis, "ip", f"Доп. DNS/IP: {'ВКЛ' if secondary_enabled else 'ВЫКЛ'}", "monitor:secondary", style="success" if secondary_enabled else None)])
     state_label = {
         "on": "ВКЛ",
         "partial": "ЧАСТИЧНО",
@@ -573,10 +578,12 @@ def dictionary_items_keyboard(kind: str, items: list[str], emojis: dict[str, str
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def dictionary_edit_keyboard(kind: str, idx: int, emojis: dict[str, str], provider_url: str = "", accounts: list[dict] | None = None) -> InlineKeyboardMarkup:
+def dictionary_edit_keyboard(kind: str, idx: int, emojis: dict[str, str], provider_url: str = "", accounts: list[dict] | None = None, fee_targets: list[dict] | None = None) -> InlineKeyboardMarkup:
     rows = [[button(emojis, "edit", "Переименовать", f"dict:rename:{kind}:{idx}")]]
     if kind == "provider":
         rows.append([button(emojis, "provider", "Ссылка на ЛК", f"dict:url:{idx}")])
+        for target in (fee_targets or []):
+            rows.append([button(emojis, "ip", f"Стоимость смены IP · {target['currency']}", f"ipfee:edit:{target['id']}")])
         for account in (accounts or []):
             currency = account['currency']
             rows.append([button(emojis, "payments", f"Пополнить баланс {currency}", f"hostbalance:topup:{idx}:{currency}", style="success")])
@@ -760,6 +767,10 @@ def server_card(server: dict, emojis: dict[str, str]) -> str:
             f"{e(emojis, 'calendar')} <b>{date.fromisoformat(server['next_due']).strftime('%d.%m.%y')}</b> · {when}",
             f"{e(emojis, 'cycle')} {h(cycle_label(server['cycle'], server['cycle_days']))}",
         ]
+    if "ip_change_fee" in server:
+        fee = server["ip_change_fee"]
+        label = money(fee, server['currency']) if fee is not None else "не задана"
+        lines.append(f"{e(emojis, 'money')} Смена IP: <b>{h(label)}</b>")
     if server.get("ip"):
         suffix = server.get("address_suffix")
         address = f"<code>{h(server['ip'])}</code>"
@@ -768,6 +779,11 @@ def server_card(server: dict, emojis: dict[str, str]) -> str:
         lines.append(f"{e(emojis, 'ip')} {address}")
         if server.get("monitor_enabled"):
             lines.append(f"{e(emojis, 'monitor')} Мониторинг доступности: <b>включён</b>")
+    if server.get("ip_secondary"):
+        address = f"<code>{h(server['ip_secondary'])}</code>"
+        if server.get("secondary_suffix"):
+            address += f" (<code>{h(server['secondary_suffix'])}</code>)"
+        lines.append(f"{e(emojis, 'ip')} Доп.: {address}")
     if server.get("country"):
         lines.append(f"{e(emojis, 'country')} {h(server['country'])}")
     tags = [x.strip() for x in str(server.get("tags") or "").split(",") if x.strip()]
